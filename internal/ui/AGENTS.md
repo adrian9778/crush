@@ -27,7 +27,8 @@ The UI uses a **hybrid rendering** approach:
    `uv.ScreenBuffer`, and components draw into sub-regions using
    `uv.NewStyledString(str).Draw(scr, rect)`. Layout is rectangle-based via
    a `uiLayout` struct with fields like `layout.header`, `layout.main`,
-   `layout.editor`, `layout.sidebar`, `layout.pills`, `layout.status`.
+   `layout.terminal`, `layout.editor`, `layout.sidebar`, `layout.pills`,
+   `layout.sessionDetails`, and `layout.status`.
 2. **String-based**: Sub-components like `list.List` and `completions` render
    to strings, which are painted onto the screen buffer.
 3. **`View()`** draws onto a screen buffer recycled from the last frame,
@@ -42,10 +43,11 @@ The `UI` struct is the top-level Bubble Tea model. Key fields:
 - `layout uiLayout` — computed layout rectangles
 - `state uiState` — `uiOnboarding | uiInitialize | uiLanding | uiChat`
 - `focus uiFocusState` — `uiFocusNone | uiFocusEditor | uiFocusMain`
-- `chat *Chat` — wraps `list.List` for the message view
+- `chat *Chat` — chat model wrapping `list.List` for the message view
 - `textarea textarea.Model` — the input editor
 - `dialog *dialog.Overlay` — stacked dialog system
-- `completions`, `attachments` — sub-components
+- `completions *completions.Completions`, `attachments *attachments.Attachments`
+  — sub-components
 
 Keep most logic and state here. This is where:
 
@@ -131,21 +133,30 @@ RenderTool(sty *styles.Styles, width int, opts *ToolRenderOpts) string
 `NewToolMessageItem` in `chat/tools.go` is the central factory that routes
 tool names to specific types:
 
-| File                  | Tools rendered                                 |
-| --------------------- | ---------------------------------------------- |
-| `chat/bash.go`        | Bash, JobOutput, JobKill                       |
-| `chat/file.go`        | View, Write, Edit, MultiEdit, Download         |
-| `chat/search.go`      | Glob, Grep, LS, Sourcegraph                    |
-| `chat/fetch.go`       | Fetch, WebFetch, WebSearch                     |
-| `chat/agent.go`       | Agent, AgenticFetch                            |
-| `chat/diagnostics.go` | Diagnostics                                    |
-| `chat/references.go`  | References                                     |
-| `chat/lsp_restart.go` | LSPRestart                                     |
-| `chat/todos.go`       | Todos                                          |
-| `chat/mcp.go`         | MCP tools (`mcp_` prefix)                      |
-| `chat/generic.go`     | Fallback for unrecognized tools                |
-| `chat/assistant.go`   | Assistant messages (thinking, content, errors) |
-| `chat/user.go`        | User messages (input + attachments)            |
+| File                     | Tools rendered                                 |
+| ------------------------ | ---------------------------------------------- |
+| `chat/bash.go`           | Bash, JobOutput, JobKill, JobList              |
+| `chat/terminal.go`       | Terminal                                       |
+| `chat/file.go`           | View, Write, Edit, MultiEdit, Download         |
+| `chat/search.go`         | Glob, Grep, LS, Sourcegraph                    |
+| `chat/fetch.go`          | Fetch, WebFetch, WebSearch                     |
+| `chat/agent.go`          | Agent, AgentDispatch, AgenticFetch             |
+| `chat/agent_control.go`  | AgentSend, AgentStatus, AgentStop              |
+| `chat/diagnostics.go`    | Diagnostics                                    |
+| `chat/question.go`       | Question                                       |
+| `chat/references.go`     | References                                     |
+| `chat/definition.go`     | Definition                                     |
+| `chat/rename.go`         | Rename                                         |
+| `chat/replace_symbol.go` | ReplaceSymbol                                  |
+| `chat/call_hierarchy.go` | CallHierarchy                                  |
+| `chat/symbols.go`        | Symbols                                        |
+| `chat/lsp_restart.go`    | LSPRestart                                     |
+| `chat/todos.go`          | Todos                                          |
+| `chat/mcp.go`            | MCP tools (`mcp_` prefix)                      |
+| `chat/docker_mcp.go`     | Docker MCP tools                               |
+| `chat/generic.go`        | Fallback for unrecognized tools                |
+| `chat/assistant.go`      | Assistant messages (thinking, content, errors) |
+| `chat/user.go`           | User messages (input + attachments)            |
 
 ### Styling
 
@@ -193,8 +204,9 @@ box width — border and padding live *inside* it.
 
 ### Shared Context
 
-The `common.Common` struct holds `*app.App` and `*styles.Styles`. Thread it
-through all components that need access to app state or styles.
+The `common.Common` struct holds `workspace.Workspace` and
+`*styles.Styles`. Thread it through all components that need access to app
+state or styles.
 
 ## File Organization
 
@@ -213,6 +225,10 @@ through all components that need access to app state or styles.
 - `anim/` — Animated spinnner
 - `image/` — Terminal image rendering (Kitty graphics)
 - `logo/` — Logo rendering
+- `exitbanner/` — Exit banner rendering
+- `keyhint/` — Keybind hint rendering
+- `notification/` — Desktop notification rendering
+- `xchroma/` — Chroma syntax-highlighter wrappers and lexer lookup
 - `util/` — Small shared utilities and message types
 
 ## Common Gotchas

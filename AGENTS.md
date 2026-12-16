@@ -17,20 +17,24 @@ The module path is `github.com/charmbracelet/crush`.
 main.go                            CLI entry point (cobra via internal/cmd)
 internal/
   app/app.go                       Top-level wiring: DB, config, agents, LSP, MCP, events
-  cmd/                             CLI commands (root, run, login, models, stats, sessions)
+  cmd/                             CLI commands (root, run, server, login, logout, models,
+                                   stats, session, projects, usage, plugin, update-providers)
   config/
     config.go                      Config struct, context file paths, agent definitions
+    store.go                       ConfigStore: layered load, hot reload, overrides
     load.go                        crushrc and crush.json loading and validation
     provider.go                    Provider configuration and model resolution
+    syncer.go                      Provider catalog fetch/merge/embedded fallback
   shellconfig/                      Bash-powered config format (crushrc builtins)
   agent/
     agent.go                       SessionAgent: runs LLM conversations per session
-    coordinator.go                 Coordinator: manages named agents ("coder", "task")
+    coordinator.go                 Coordinator: manages named agents (coder, plan, task)
+    agent_tool.go                  Delegation tool: dispatch/send/status/stop subagents
     hooked_tool.go                 Decorator that runs PreToolUse hooks before tool execution
     prompts.go                     Loads Go-template system prompts
-    templates/                     System prompt templates (coder.md.tpl, task.md.tpl, etc.)
+    templates/                     System prompt templates (coder.md.tpl, plan.md.tpl, task.md.tpl)
     tools/                         All built-in tools (bash, edit, view, grep, glob, etc.)
-      mcp/                         MCP client integration
+      mcp/                         MCP client integration (servers, prompts, resources, channels)
   hooks/                           Hook engine: runs user shell commands on hook events
     hooks.go                       Decision types, aggregation logic, event constants
     runner.go                      Parallel hook execution, timeout, dedup
@@ -48,13 +52,43 @@ internal/
                                    pinentry (native passphrase dialogs via loopback pinentry)
   sshaskpass/                      Integrated SSH askpass: OpenSSH credential prompts and security key
                                    touches rendered as native dialogs and warnings
-  skills/                          Skill file discovery and loading
-  shell/                           Bash command execution with background job support
+  skills/                          Markdown skill discovery/loading/tracking with embedded builtins
+  commands/                        User and project slash commands, skill-backed commands, MCP prompts
+  compaction/                      Context-window budgeting, summarization policy, tool-output
+                                   pruning, and transcript spill to disk
+  ledger/                          Persisted per-session memory rows written by compaction
+                                   (append, decay, undo-decay)
+  redact/                          Secret hiding in shown output and restoration for tool input
+  login/                           Interactive OAuth and API-key sign-in flows
+  logout/                          Account logout prompts and removal
+  oauth/                           Provider auth specs, token handling, and auth gateway config
+  gateway/                         HTTP adapter that applies a provider's declared jq rewriting
+  discover/                        Model discovery from local runtimes (Ollama, LM Studio, ...)
+  usage/                           Remaining subscription quota reported by a provider
+  update/                          GitHub release check for a newer Crush build
+  server/                          Crush server: HTTP, TCP, and Unix socket endpoints
+  backend/                         Transport-agnostic workspace, session, agent, and event ops
+  client/                          HTTP SDK client for a running Crush server
+  proto/                           JSON wire types shared by server, client, and backend
+  workspace/                       Workspace interface with the local and client implementations
+  apigen/                          Fluent endpoint definitions driving mux routes and OpenAPI docs
+  herdr/                           Agent state reporting to a herdr multiplexer pane
+  question/                        Blocking user questions published over pubsub
+  terminal/                        Bridge between tool-spawned shells and the attached UI
+  projects/                        Known working directories, ordered by recency
   event/                           Telemetry (PostHog)
   pubsub/                          Internal pub/sub for cross-component messaging
-  filetracker/                     Tracks files touched per session
-  history/                         Prompt history
+  filetracker/                     Tracks files read per session
+  history/                         File content versions captured per session
+  shell/                           Bash command execution with background job support
+  log/                             slog setup with rotation, panic recovery, and HTTP logging
 ```
+
+Supporting utility packages live beside the feature packages above: `dirid`
+(directory identity across path spellings), `ansiext`, `stringext`, `filepathext`,
+`fsext`, `format`, `diff`, `diffdetect`, `httpx`, `csync`, `home`, `env`,
+`version`, `gitutil`, `mcpname`, `jq`, `clipboard`, `lock`, `dns`, and `log`
+(see each package comment for its role).
 
 ### Key Dependency Roles
 
@@ -64,12 +98,19 @@ internal/
 - **`charm.land/bubbletea/v2`**: TUI framework powering the interactive UI.
 - **`charm.land/lipgloss/v2`**: Terminal styling.
 - **`charm.land/glamour/v2`**: Markdown rendering in the terminal.
-- **`charm.land/catwalk`**: Snapshot/golden-file testing for TUI components.
+- **`charm.land/catwalk/v3`**: The model and provider catalog. Crush prices
+  models from the catalog it ships and fetches updates from the Catwalk
+  service; `pkg/embedded` bundles the fallback catalog.
+- **`github.com/charmbracelet/ultraviolet`**: Screen-buffer renderer the UI
+  draws into (`uv.ScreenBuffer`, `uv.NewStyledString(...).Draw`).
+- **`github.com/charmbracelet/x/exp/golden`**: Golden-file assertions for TUI
+  and diff output.
 - **`sqlc`**: Generates Go code from SQL queries in `internal/db/sql/`.
 
 ### Key Patterns
 
-- **Config is a Service**: accessed via `config.Service`, not global state.
+- **Config is a Service**: accessed via `config.ConfigStore` (created by
+  `config.NewConfigStore`), not global state.
 - **Tools are self-documenting**: each tool has a `.go` implementation and a
   `.md` description file in `internal/agent/tools/`.
 - **System prompts are Go templates**: `internal/agent/templates/*.md.tpl`
@@ -114,12 +155,12 @@ internal/
 
 - **Build**: `go build .` or `go run .`
 - **Test**: `task test` or `go test ./...` (run single test:
-  `go test ./internal/llm/prompt -run TestGetContextFromPaths`)
+  `go test ./internal/config -run TestCachePathFor`)
 - **Update Golden Files**: `go test ./... -update` (regenerates `.golden`
   files when test output changes)
   - Update specific package:
-    `go test ./internal/tui/components/core -update` (in this case,
-    we're updating "core")
+    `go test ./internal/ui/diffview -update` (in this case,
+    we're updating "diffview")
 - **Lint**: `task lint:fix`
 - **Format**: `task fmt` (`gofumpt -w .`)
 - **Modernize**: `task modernize` (runs `modernize` which makes code
@@ -158,29 +199,43 @@ internal/
 - **Comments**: End comments in periods unless comments are at the end of the
   line.
 
-## Testing with Mock Providers
+## Testing with Provider Catalogs
 
-When writing tests that involve provider configurations, use the mock
-providers to avoid API calls:
+Provider lists come from the Catwalk and Hyper syncers, which hit the
+network unless told otherwise. Tests keep this deterministic by swapping the
+syncers for mocks rather than flagging a global mock mode:
 
 ```go
-func TestYourFunction(t *testing.T) {
-    // Enable mock providers for testing
-    originalUseMock := config.UseMockProviders
-    config.UseMockProviders = true
-    defer func() {
-        config.UseMockProviders = originalUseMock
-        config.ResetProviders()
-    }()
+func TestYourProviderLogic(t *testing.T) {
+	resetProviderState()
+	defer resetProviderState()
 
-    // Reset providers to ensure fresh mock data
-    config.ResetProviders()
+	tmpDir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", tmpDir)
 
-    // Your test code here - providers will now return mock data
-    providers := config.Providers()
-    // ... test logic
+	// mockCatwalkClient lives in internal/config/catwalk_test.go.
+	catwalkSyncer = newCatwalkSync()
+	catwalkSyncer.Init(
+		(&mockCatwalkClient{providers: []catwalk.Provider{
+			{Name: "Provider1", ID: "p1"},
+		}}).GetProviders,
+		tmpDir+"/crush/providers.json",
+		true,
+	)
+	// ... assert against Providers(cfg)
 }
 ```
+
+Outside `internal/config`, implement the small `GetProviders` / `Get`
+function value the syncer accepts, or drive
+`config.ConfigStore` with a temp `XDG_DATA_HOME`.
+
+`resetProviderState` re-arms the sync-once and resets both syncers, so tests
+never share catalog state. For provider resolution logic, build
+`map[string]config.ProviderConfig` fixtures directly (see
+`internal/app/provider_test.go`). Disabling auto-update for a run:
+`CRUSH_DISABLE_PROVIDER_AUTO_UPDATE=1` or
+`Options.DisableProviderAutoUpdate`.
 
 ## Formatting
 
