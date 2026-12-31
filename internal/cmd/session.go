@@ -25,6 +25,7 @@ import (
 	"github.com/charmbracelet/crush/internal/event"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/session"
+	"github.com/charmbracelet/crush/internal/stringext"
 	"github.com/charmbracelet/crush/internal/ui/chat"
 	"github.com/charmbracelet/crush/internal/ui/common"
 	"github.com/charmbracelet/crush/internal/workspace"
@@ -122,7 +123,7 @@ func init() {
 type sessionStore interface {
 	sessionFinder
 	DeleteSession(ctx context.Context, id string) error
-	RenameSession(ctx context.Context, sess session.Session, title string) error
+	RenameSession(ctx context.Context, id, title string) (session.Session, error)
 	ListMessages(ctx context.Context, sessionID string) ([]message.Message, error)
 	Config() *config.Config
 }
@@ -152,8 +153,8 @@ func (s localSessionStore) DeleteSession(ctx context.Context, id string) error {
 	return s.sessions.Delete(ctx, id)
 }
 
-func (s localSessionStore) RenameSession(ctx context.Context, sess session.Session, title string) error {
-	return s.sessions.Rename(ctx, sess.ID, title)
+func (s localSessionStore) RenameSession(ctx context.Context, id, title string) (session.Session, error) {
+	return s.sessions.Rename(ctx, id, title)
 }
 
 func (s localSessionStore) ListMessages(ctx context.Context, sessionID string) ([]message.Message, error) {
@@ -162,18 +163,6 @@ func (s localSessionStore) ListMessages(ctx context.Context, sessionID string) (
 
 func (s localSessionStore) Config() *config.Config {
 	return s.cfg
-}
-
-// serverSessionStore goes through the server. The API has no rename, so a
-// rename saves the session with its new title, as the TUI does.
-type serverSessionStore struct {
-	*workspace.ClientWorkspace
-}
-
-func (s serverSessionStore) RenameSession(ctx context.Context, sess session.Session, title string) error {
-	sess.Title = title
-	_, err := s.SaveSession(ctx, sess)
-	return err
 }
 
 func sessionSetup(cmd *cobra.Command) (context.Context, sessionStore, func(), error) {
@@ -186,12 +175,16 @@ func sessionSetup(cmd *cobra.Command) (context.Context, sessionStore, func(), er
 
 	// Like `crush run`, only use a server that is already up rather than
 	// leave one behind for a one-off command.
-	if clientServer && serverRunning(ctx) {
+	running, err := useRunningServer(ctx, clientServer)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if running {
 		c, ws, cleanup, err := connectToServer(cmd)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		return ctx, serverSessionStore{workspace.NewClientWorkspace(c, *ws)}, cleanup, nil
+		return ctx, workspace.NewClientWorkspace(c, *ws), cleanup, nil
 	}
 
 	cfg, _, conn, err := openLocalDB(cmd, cfg)
@@ -286,7 +279,7 @@ func runSessionList(cmd *cobra.Command, _ []string) error {
 	for _, s := range list {
 		hash := session.HashID(s.ID)[:7]
 		date := time.Unix(s.CreatedAt, 0).Format(time.RFC3339)
-		title := strings.ReplaceAll(s.Title, "\n", " ")
+		title := stringext.Printable(strings.ReplaceAll(s.Title, "\n", " "))
 		title = ansi.Truncate(title, titleWidth, "…")
 		_, writeErr = fmt.Fprintln(w, hashStyle.Render(hash), dateStyle.Render(date), title)
 		if writeErr != nil {
@@ -486,7 +479,7 @@ func runSessionRename(cmd *cobra.Command, args []string) error {
 	}
 
 	newTitle := strings.Join(args[1:], " ")
-	if err := svc.RenameSession(ctx, sess, newTitle); err != nil {
+	if _, err := svc.RenameSession(ctx, sess.ID, newTitle); err != nil {
 		return fmt.Errorf("failed to rename session: %w", err)
 	}
 
@@ -610,7 +603,7 @@ func outputSessionHuman(ctx context.Context, cfg *config.Config, sess session.Se
 
 	fmt.Fprintln(&buf, keyStyle.Render("ID:    ")+valStyle.Render(hash))
 	fmt.Fprintln(&buf, keyStyle.Render("UUID:  ")+valStyle.Render(sess.ID))
-	fmt.Fprintln(&buf, keyStyle.Render("Title: ")+valStyle.Render(sess.Title))
+	fmt.Fprintln(&buf, keyStyle.Render("Title: ")+valStyle.Render(stringext.Printable(sess.Title)))
 	fmt.Fprintln(&buf, keyStyle.Render("Date:  ")+valStyle.Render(created))
 	if len(skills) > 0 {
 		skillNames := make([]string, len(skills))
@@ -621,7 +614,7 @@ func outputSessionHuman(ctx context.Context, cfg *config.Config, sess session.Se
 					timestamp = t.Format("15:04:05 -0700")
 				}
 			}
-			skillNames[i] = fmt.Sprintf("%s (%s)", s.Name, timestamp)
+			skillNames[i] = fmt.Sprintf("%s (%s)", stringext.Printable(s.Name), timestamp)
 		}
 		fmt.Fprintln(&buf, keyStyle.Render("Skills: ")+valStyle.Render(strings.Join(skillNames, ", ")))
 	}
@@ -644,7 +637,7 @@ func outputSessionHuman(ctx context.Context, cfg *config.Config, sess session.Se
 	w, cleanup, usingPager := sessionWriter(ctx, contentHeight)
 	defer cleanup()
 
-	_, err := io.WriteString(w, buf.String())
+	_, err := io.WriteString(w, stringext.PrintableStyled(common.BlankCodespanPadding(buf.String())))
 	// Ignore broken pipe errors when using a pager. This happens when the user
 	// exits the pager early (e.g., pressing 'q' in less), which closes the pipe
 	// and causes subsequent writes to fail. These errors are expected user behavior.
